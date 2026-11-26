@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graph-Zettel – Breiten- und Tiefensuche enaktiv</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#666; --line:#ddd; --accent:#2b6cb0; }
+  * { box-sizing:border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); margin:0; background:#fafafa; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  .panel { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  form { display:grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap:12px 16px; }
+  label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:4px; }
+  label.check { flex-direction:row; align-items:center; gap:8px; color:var(--fg); }
+  input[type=number], input[type=text] { font-size:1rem; padding:6px 8px; border:1px solid #bbb; border-radius:5px; }
+  .seedrow { display:flex; gap:6px; }
+  .seedrow input { flex:1; min-width:0; }
+  button { font-size:1rem; padding:7px 14px; border-radius:5px; border:1px solid #999; background:#f2f2f2; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .actions { display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap; }
+  #msgs { font-size:.9rem; }
+  #msgs .warn { color:#a15c00; }
+  #msgs .ok { color:#2f7d32; }
+  .preview { display:grid; grid-template-columns: 2fr 1fr; gap:16px; }
+  @media (max-width: 760px) { .preview { grid-template-columns: 1fr; } }
+  svg { width:100%; height:auto; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  pre { font-size:.9rem; margin:0; white-space:pre-wrap; }
+  h2 { font-size:1.05rem; margin:0 0 10px; }
+  .hint { font-size:.85rem; color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Graph-Zettel</h1>
+  <p class="sub">Zettel zum enaktiven Einstieg in Breiten- und Tiefensuche: Jede Schülerin / jeder Schüler ist ein Knoten und kennt nur die eigenen Nachbarn.</p>
+
+  <div class="panel">
+    <form id="form" onsubmit="return false">
+      <label>Anzahl Knoten (max. 26)
+        <input type="number" id="nodes" min="3" max="26" value="25"></label>
+      <label>Garantie ab … anwesenden Schülern
+        <input type="number" id="minNodes" min="2" max="26" value="18"></label>
+      <label>Anzahl Komponenten
+        <input type="number" id="components" min="1" max="8" value="1"></label>
+      <label>Min. Nachbarn pro Knoten
+        <input type="number" id="minDeg" min="1" max="5" value="2"></label>
+      <label>Max. Nachbarn pro Knoten
+        <input type="number" id="maxDeg" min="1" max="5" value="3"></label>
+      <label>Seed
+        <span class="seedrow"><input type="number" id="seed" min="0" value="1"><button type="button" id="rand" title="Neuer zufälliger Seed">Zufällig</button></span></label>
+      <label>Bezeichnung (steht auf jedem Zettel)
+        <input type="text" id="label" value="V1" maxlength="20"></label>
+      <label class="check"><input type="checkbox" id="solution" checked> Lösungsseite anhängen</label>
+    </form>
+    <div class="actions">
+      <button type="button" class="primary" id="pdf">PDF herunterladen</button>
+      <div id="msgs"></div>
+    </div>
+  </div>
+
+  <div class="panel preview">
+    <div>
+      <h2>Vorschau Graph</h2>
+      <div id="svgwrap"></div>
+      <p class="hint">Gestrichelt: Knoten, die entfallen, wenn nur so viele Schüler da sind wie bei „Garantie ab“ eingestellt. Fehlen Schüler, die Zettel vom Ende des Alphabets weglassen – dann bleibt die Anzahl der Komponenten erhalten.</p>
+    </div>
+    <div>
+      <h2>Adjazenzliste</h2>
+      <pre id="adj"></pre>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Random numbers (seeded, reproducible)
+// ---------------------------------------------------------------------------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function pick(rng, arr) { return arr[Math.floor(rng() * arr.length)]; }
+function shuffle(rng, arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+// ---------------------------------------------------------------------------
+// Graph generation
+//
+// Nodes are added in alphabetical order. Each new node is attached to an
+// earlier node of its component, so every alphabetical prefix A..k is
+// connected per component. If students are missing, dropping slips from the
+// end of the alphabet therefore never changes the number of components
+// (as long as at least minNodes slips are handed out).
+// ---------------------------------------------------------------------------
+function tryBuild(p, rng) {
+  const n = p.nodes, c = p.components;
+  const adj = Array.from({ length: n }, () => new Set());
+  const comp = new Array(n);
+  const counts = new Array(c).fill(0);
+
+  const addEdge = (i, j) => { adj[i].add(j); adj[j].add(i); };
+
+  // Raise degree (counted inside the prefix 0..limit-1) to at least minDeg.
+  function fill(limit) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const degIn = (i) => [...adj[i]].filter((j) => j < limit).length;
+      const needy = shuffle(rng, [...Array(limit).keys()].filter((i) => degIn(i) < p.minDeg && adj[i].size < p.maxDeg));
+      for (const i of needy) {
+        if (degIn(i) >= p.minDeg || adj[i].size >= p.maxDeg) continue;
+        const cand = [];
+        for (let j = 0; j < limit; j++) {
+          if (j !== i && comp[j] === comp[i] && !adj[i].has(j) && adj[j].size < p.maxDeg) cand.push(j);
+        }
+        if (!cand.length) continue;
+        // prefer partners that also need edges
+        const needyCand = cand.filter((j) => degIn(j) < p.minDeg);
+        addEdge(i, pick(rng, needyCand.length ? needyCand : cand));
+        changed = true;
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    const min = Math.min(...counts);
+    const ci = pick(rng, [...counts.keys()].filter((k) => counts[k] === min));
+    comp[i] = ci;
+    counts[ci]++;
+    const earlier = [];
+    for (let j = 0; j < i; j++) if (comp[j] === ci) earlier.push(j);
+    if (earlier.length) {
+      const free = earlier.filter((j) => adj[j].size < p.maxDeg);
+      addEdge(i, pick(rng, free.length ? free : earlier));
+    }
+    if (i === p.minNodes - 1) fill(p.minNodes);
+  }
+  fill(n);
+
+  // a few extra edges for more cycles
+  const extra = Math.round(n * 0.1);
+  for (let k = 0, tries = 0; k < extra && tries < 200; tries++) {
+    const i = Math.floor(rng() * n), j = Math.floor(rng() * n);
+    if (i === j || comp[i] !== comp[j] || adj[i].has(j)) continue;
+    if (adj[i].size >= p.maxDeg || adj[j].size >= p.maxDeg) continue;
+    addEdge(i, j); k++;
+  }
+
+  const adjList = adj.map((s) => [...s].sort((a, b) => a - b));
+  const badFull = adjList.map((a, i) => i).filter((i) => adjList[i].length < p.minDeg || adjList[i].length > p.maxDeg);
+  const badPrefix = [];
+  for (let i = 0; i < p.minNodes; i++) {
+    if (adjList[i].filter((j) => j < p.minNodes).length < p.minDeg) badPrefix.push(i);
+  }
+  return { n, comp, adj: adjList, badFull, badPrefix, score: badFull.length * 10 + badPrefix.length };
+}
+
+function generateGraph(p) {
+  const rng = mulberry32(p.seed);
+  let best = null;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const g = tryBuild(p, rng);
+    if (!best || g.score < best.score) best = g;
+    if (g.score === 0) break;
+  }
+  // renumber components by their first node, so component 1 contains A
+  const order = [];
+  best.comp.forEach((c) => { if (!order.includes(c)) order.push(c); });
+  best.comp = best.comp.map((c) => order.indexOf(c));
+  return best;
+}
+
+// Number of components among the nodes 0..k-1 (for self-check).
+function countComponents(g, k) {
+  const seen = new Array(k).fill(false);
+  let count = 0;
+  for (let s = 0; s < k; s++) {
+    if (seen[s]) continue;
+    count++;
+    const queue = [s]; seen[s] = true;
+    while (queue.length) {
+      const v = queue.shift();
+      for (const w of g.adj[v]) if (w < k && !seen[w]) { seen[w] = true; queue.push(w); }
+    }
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------
+// Layout (force-directed, best of several runs by number of edge crossings)
+// ---------------------------------------------------------------------------
+function edgesOf(g) {
+  const e = [];
+  g.adj.forEach((a, i) => a.forEach((j) => { if (i < j) e.push([i, j]); }));
+  return e;
+}
+
+function segmentsCross(p1, p2, p3, p4) {
+  const d = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const d1 = d(p3, p4, p1), d2 = d(p3, p4, p2), d3 = d(p1, p2, p3), d4 = d(p1, p2, p4);
+  return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+}
+
+function layoutOnce(g, edges, rng) {
+  const n = g.n;
+  const pos = Array.from({ length: n }, () => [rng(), rng()]);
+  const k = Math.sqrt(1 / n);
+  let temp = 0.1;
+  for (let it = 0; it < 400; it++) {
+    const disp = Array.from({ length: n }, () => [0, 0]);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = pos[i][0] - pos[j][0], dy = pos[i][1] - pos[j][1];
+        const dist = Math.max(1e-4, Math.hypot(dx, dy));
+        const f = (k * k) / dist;
+        dx /= dist; dy /= dist;
+        disp[i][0] += dx * f; disp[i][1] += dy * f;
+        disp[j][0] -= dx * f; disp[j][1] -= dy * f;
+      }
+    }
+    for (const [i, j] of edges) {
+      let dx = pos[i][0] - pos[j][0], dy = pos[i][1] - pos[j][1];
+      const dist = Math.max(1e-4, Math.hypot(dx, dy));
+      const f = (dist * dist) / k;
+      dx /= dist; dy /= dist;
+      disp[i][0] -= dx * f; disp[i][1] -= dy * f;
+      disp[j][0] += dx * f; disp[j][1] += dy * f;
+    }
+    for (let i = 0; i < n; i++) {
+      disp[i][0] -= (pos[i][0] - 0.5) * 0.15;
+      disp[i][1] -= (pos[i][1] - 0.5) * 0.15;
+      const len = Math.max(1e-6, Math.hypot(disp[i][0], disp[i][1]));
+      const step = Math.min(len, temp);
+      pos[i][0] += (disp[i][0] / len) * step;
+      pos[i][1] += (disp[i][1] / len) * step;
+    }
+    temp *= 0.985;
+  }
+  return pos;
+}
+
+function layoutScore(pos, edges) {
+  let crossings = 0;
+  for (let a = 0; a < edges.length; a++) {
+    for (let b = a + 1; b < edges.length; b++) {
+      const [i, j] = edges[a], [u, v] = edges[b];
+      if (i === u || i === v || j === u || j === v) continue;
+      if (segmentsCross(pos[i], pos[j], pos[u], pos[v])) crossings++;
+    }
+  }
+  // normalise to unit box, then penalise nodes that are very close
+  const xs = pos.map((p) => p[0]), ys = pos.map((p) => p[1]);
+  const w = Math.max(...xs) - Math.min(...xs) || 1, h = Math.max(...ys) - Math.min(...ys) || 1;
+  let close = 0;
+  for (let i = 0; i < pos.length; i++) {
+    for (let j = i + 1; j < pos.length; j++) {
+      const d = Math.hypot((pos[i][0] - pos[j][0]) / w, (pos[i][1] - pos[j][1]) / h);
+      if (d < 0.08) close++;
+    }
+  }
+  return crossings * 10 + close * 5;
+}
+
+function layoutGraph(g, seed) {
+  const rng = mulberry32(seed ^ 0x9E3779B9);
+  const edges = edgesOf(g);
+  let best = null, bestScore = Infinity;
+  for (let run = 0; run < 25; run++) {
+    const pos = layoutOnce(g, edges, rng);
+    const s = layoutScore(pos, edges);
+    if (s < bestScore) { bestScore = s; best = pos; }
+  }
+  return best;
+}
+
+// Map layout into a box [x, y, w, h] (top-left origin), keeping a padding.
+function fitToBox(pos, box, pad) {
+  const xs = pos.map((p) => p[0]), ys = pos.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const sx = (box[2] - 2 * pad) / ((maxX - minX) || 1);
+  const sy = (box[3] - 2 * pad) / ((maxY - minY) || 1);
+  return pos.map((p) => [box[0] + pad + (p[0] - minX) * sx, box[1] + pad + (p[1] - minY) * sy]);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PDF writer (standard fonts Helvetica / Helvetica-Bold, WinAnsi)
+// ---------------------------------------------------------------------------
+const HELV = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+const HELV_B = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
+const EXTRA_W = { "Ä": [667, 722], "Ö": [778, 778], "Ü": [722, 722], "ä": [556, 556], "ö": [556, 611], "ü": [556, 611], "ß": [611, 611], "–": [556, 556], "·": [278, 278] };
+
+function textWidth(str, size, bold) {
+  let w = 0;
+  for (const ch of str) {
+    const code = ch.charCodeAt(0);
+    if (code >= 32 && code <= 126) w += (bold ? HELV_B : HELV)[code - 32];
+    else if (EXTRA_W[ch]) w += EXTRA_W[ch][bold ? 1 : 0];
+    else w += 556;
+  }
+  return (w * size) / 1000;
+}
+
+const WIN_ANSI_EXTRA = { "–": 0x96, "—": 0x97, "„": 0x84, "“": 0x93, "”": 0x94, "…": 0x85, "‚": 0x82, "‘": 0x91, "’": 0x92, "€": 0x80 };
+function pdfString(str) {
+  let out = "(";
+  for (const ch of str) {
+    let code = ch.charCodeAt(0);
+    if (WIN_ANSI_EXTRA[ch]) code = WIN_ANSI_EXTRA[ch];
+    else if (code > 255 || (code >= 0x80 && code < 0xA0)) code = 0x3F; // '?'
+    const c = String.fromCharCode(code);
+    out += (c === "(" || c === ")" || c === "\\") ? "\\" + c : c;
+  }
+  return out + ")";
+}
+
+const fmt = (v) => (Math.round(v * 100) / 100).toString();
+
+// One page of drawing commands; coordinates are top-left based (points).
+class PdfPage {
+  constructor(width, height) { this.w = width; this.h = height; this.ops = []; }
+  y(v) { return this.h - v; }
+  lineWidth(w) { this.ops.push(`${fmt(w)} w`); return this; }
+  dash(on, off) { this.ops.push(on ? `[${fmt(on)} ${fmt(off)}] 0 d` : "[] 0 d"); return this; }
+  stroke(r, g, b) { this.ops.push(`${fmt(r)} ${fmt(g)} ${fmt(b)} RG`); return this; }
+  fill(r, g, b) { this.ops.push(`${fmt(r)} ${fmt(g)} ${fmt(b)} rg`); return this; }
+  line(x1, y1, x2, y2) { this.ops.push(`${fmt(x1)} ${fmt(this.y(y1))} m ${fmt(x2)} ${fmt(this.y(y2))} l S`); return this; }
+  circle(cx, cy, r, mode) {
+    const k = 0.5523 * r, y = this.y(cy);
+    this.ops.push(
+      `${fmt(cx + r)} ${fmt(y)} m`,
+      `${fmt(cx + r)} ${fmt(y + k)} ${fmt(cx + k)} ${fmt(y + r)} ${fmt(cx)} ${fmt(y + r)} c`,
+      `${fmt(cx - k)} ${fmt(y + r)} ${fmt(cx - r)} ${fmt(y + k)} ${fmt(cx - r)} ${fmt(y)} c`,
+      `${fmt(cx - r)} ${fmt(y - k)} ${fmt(cx - k)} ${fmt(y - r)} ${fmt(cx)} ${fmt(y - r)} c`,
+      `${fmt(cx + k)} ${fmt(y - r)} ${fmt(cx + r)} ${fmt(y - k)} ${fmt(cx + r)} ${fmt(y)} c`,
+      mode || "S");
+    return this;
+  }
+  text(x, y, str, size, bold, align) {
+    let tx = x;
+    if (align === "center") tx = x - textWidth(str, size, bold) / 2;
+    else if (align === "right") tx = x - textWidth(str, size, bold);
+    this.ops.push(`BT /${bold ? "F2" : "F1"} ${fmt(size)} Tf ${fmt(tx)} ${fmt(this.y(y))} Td ${pdfString(str)} Tj ET`);
+    return this;
+  }
+  content() { return this.ops.join("\n"); }
+}
+
+function buildPdf(pages) {
+  const objects = [];
+  const add = (body) => { objects.push(body); return objects.length; };
+  const catalogId = add(null);
+  const pagesId = add(null);
+  const f1 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  const f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+  const pageIds = [];
+  for (const p of pages) {
+    const stream = p.content();
+    const contentId = add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+    pageIds.push(add(`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${fmt(p.w)} ${fmt(p.h)}] ` +
+      `/Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${contentId} 0 R >>`));
+  }
+  objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((i) => i + " 0 R").join(" ")}] /Count ${pageIds.length} >>`;
+
+  // all content is single-byte (WinAnsi), so string length == byte length
+  let out = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+  const offsets = [];
+  objects.forEach((body, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${body}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offsets) out += String(o).padStart(10, "0") + " 00000 n \n";
+  out += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+
+  const bytes = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 0xFF;
+  return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// Slips and solution page
+// ---------------------------------------------------------------------------
+const A4W = 595.28, A4H = 841.89;
+const COMP_FILL = [[1, 1, 1], [0.85, 0.92, 1], [1, 0.9, 0.8], [0.86, 0.95, 0.86], [0.95, 0.88, 0.97], [1, 0.97, 0.8], [0.88, 0.88, 0.88], [0.8, 0.95, 0.95]];
+
+function drawSlip(page, x, y, w, h, node, g, p) {
+  const pad = 20;
+  const letter = LETTERS[node];
+  const nbrs = g.adj[node];
+  page.fill(0.45, 0.45, 0.45).text(x + w - pad, y + pad + 2, p.label, 7, false, "right").fill(0, 0, 0);
+
+  // own node
+  const cx = x + pad + 26, cy = y + pad + 30;
+  page.lineWidth(1.6).stroke(0, 0, 0).circle(cx, cy, 24);
+  page.text(cx, cy + 10, letter, 28, true, "center");
+  const tx = x + pad + 66;
+  page.text(tx, y + pad + 20, "Du bist Knoten " + letter + ".", 11, false);
+  page.text(tx, y + pad + 46, "Dein Name:", 10, false);
+  page.lineWidth(0.6).line(tx + 56, y + pad + 48, x + w - pad, y + pad + 48);
+
+  // neighbours
+  page.text(x + pad, y + pad + 76, nbrs.length === 1 ? "Dein Nachbar:" : "Deine Nachbarn:", 10, true);
+  const y0 = y + pad + 84;
+  const rowH = Math.min(30, (h - pad - (y0 - y)) / Math.max(1, nbrs.length));
+  const r = Math.min(10, rowH * 0.38);
+  nbrs.forEach((j, idx) => {
+    const ry = y0 + idx * rowH + rowH / 2;
+    const ncx = x + pad + 12;
+    page.lineWidth(1).circle(ncx, ry, r);
+    page.text(ncx, ry + r * 0.42, LETTERS[j], r * 1.15, true, "center");
+    page.text(ncx + 20, ry + 4, "Name:", 10, false);
+    page.lineWidth(0.6).line(ncx + 52, ry + 6, x + w - pad, ry + 6);
+  });
+}
+
+function slipPages(g, p) {
+  const cols = 2, rows = 4, sw = A4W / cols, sh = A4H / rows;
+  const pages = [];
+  for (let start = 0; start < g.n; start += cols * rows) {
+    const page = new PdfPage(A4W, A4H);
+    for (let k = 0; k < cols * rows && start + k < g.n; k++) {
+      const node = start + k;
+      drawSlip(page, (k % cols) * sw, Math.floor(k / cols) * sh, sw, sh, node, g, p);
+    }
+    // cut lines
+    page.lineWidth(0.5).stroke(0.6, 0.6, 0.6).dash(4, 3);
+    for (let c = 1; c < cols; c++) page.line(c * sw, 0, c * sw, A4H);
+    for (let r = 1; r < rows; r++) page.line(0, r * sh, A4W, r * sh);
+    page.dash(0).stroke(0, 0, 0);
+    pages.push(page);
+  }
+  return pages;
+}
+
+function compText(c) { return c === 1 ? "1 Komponente" : c + " Komponenten"; }
+
+function wrapText(str, size, bold, maxW) {
+  const words = str.split(" "), lines = [];
+  let cur = "";
+  for (const wd of words) {
+    const t = cur ? cur + " " + wd : wd;
+    if (textWidth(t, size, bold) > maxW && cur) { lines.push(cur); cur = wd; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+function solutionPage(g, p, pos) {
+  const page = new PdfPage(A4W, A4H);
+  const m = 40;
+  page.text(m, 52, "Lösung – " + p.label, 16, true);
+  page.text(m, 70, `Seed ${p.seed} · ${g.n} Knoten (A–${LETTERS[g.n - 1]}) · ${compText(p.components)} · Garantie ab ${p.minNodes} Schülern`, 9, false);
+
+  const box = [m, 84, A4W - 2 * m, 390];
+  page.lineWidth(0.5).stroke(0.75, 0.75, 0.75).fill(1, 1, 1);
+  page.ops.push(`${fmt(box[0])} ${fmt(page.y(box[1] + box[3]))} ${fmt(box[2])} ${fmt(box[3])} re S`);
+  const pts = fitToBox(pos, box, 22);
+  const optional = (i) => i >= p.minNodes;
+
+  page.stroke(0, 0, 0);
+  for (const [i, j] of edgesOf(g)) {
+    page.lineWidth(1).dash(optional(i) || optional(j) ? 3 : 0, 2);
+    page.line(pts[i][0], pts[i][1], pts[j][0], pts[j][1]);
+  }
+  for (let i = 0; i < g.n; i++) {
+    const f = COMP_FILL[p.components > 1 ? (g.comp[i] + 1) % COMP_FILL.length || 1 : 0];
+    page.fill(...f).lineWidth(1.2).dash(optional(i) ? 2.5 : 0, 1.5).circle(pts[i][0], pts[i][1], 12, "B");
+    page.fill(0, 0, 0).text(pts[i][0], pts[i][1] + 4, LETTERS[i], 11, true, "center");
+  }
+  page.dash(0);
+
+  let y = box[1] + box[3] + 30;
+  page.text(m, y, "Adjazenzliste", 12, true);
+  y += 18;
+  const perCol = Math.ceil(g.n / 3), colW = (A4W - 2 * m) / 3;
+  for (let i = 0; i < g.n; i++) {
+    const cx = m + Math.floor(i / perCol) * colW, cy = y + (i % perCol) * 14;
+    page.text(cx, cy, LETTERS[i] + ":", 10, true);
+    page.text(cx + 16, cy, g.adj[i].map((j) => LETTERS[j]).join(", "), 10, false);
+  }
+  y += perCol * 14 + 16;
+
+  if (p.components > 1) {
+    page.text(m, y, "Komponenten", 12, true);
+    y += 16;
+    for (let c = 0; c < p.components; c++) {
+      const members = [...Array(g.n).keys()].filter((i) => g.comp[i] === c).map((i) => LETTERS[i]).join(", ");
+      for (const ln of wrapText(`${c + 1}: ${members}`, 10, false, A4W - 2 * m)) { page.text(m, y, ln, 10, false); y += 14; }
+    }
+    y += 6;
+  }
+
+  const notes = [
+    `Zettel in alphabetischer Reihenfolge austeilen. Fehlen Schüler, die letzten Buchstaben weglassen – bei mindestens ${p.minNodes} ausgeteilten Zetteln bleibt es bei ${compText(p.components)}. Gestrichelt: Knoten nach dem ${p.minNodes}. Buchstaben und ihre Kanten.`,
+    "Nachbarn, deren Zettel nicht ausgeteilt wurden, auf den Zetteln streichen lassen.",
+  ];
+  page.fill(0.3, 0.3, 0.3);
+  for (const note of notes) {
+    for (const ln of wrapText(note, 9, false, A4W - 2 * m)) { page.text(m, y, ln, 9, false); y += 12; }
+    y += 3;
+  }
+  page.fill(0, 0, 0);
+  return page;
+}
+
+// ---------------------------------------------------------------------------
+// Parameters and checks
+// ---------------------------------------------------------------------------
+function normalizeParams(raw) {
+  const int = (v, d) => (Number.isFinite(+v) && String(v).trim() !== "" ? Math.round(+v) : d);
+  const p = {
+    nodes: int(raw.nodes, 25), minNodes: int(raw.minNodes, 18), components: int(raw.components, 1),
+    minDeg: int(raw.minDeg, 2), maxDeg: int(raw.maxDeg, 3), seed: int(raw.seed, 1) >>> 0,
+    label: String(raw.label || "").trim() || "V1", solution: raw.solution !== false,
+  };
+  const msgs = [];
+  const clamp = (key, lo, hi) => {
+    const v = Math.min(hi, Math.max(lo, p[key]));
+    if (v !== p[key]) { msgs.push(`${key} auf ${v} gesetzt.`); p[key] = v; }
+  };
+  clamp("nodes", 3, 26);
+  clamp("minNodes", 1, p.nodes);
+  clamp("components", 1, Math.max(1, Math.floor(p.minNodes / 2)));
+  clamp("maxDeg", 1, 5);
+  clamp("minDeg", 1, p.maxDeg);
+  return { p, msgs };
+}
+
+function checkGraph(g, p) {
+  const msgs = [];
+  for (let k = p.minNodes; k <= g.n; k++) {
+    const c = countComponents(g, k);
+    if (c !== p.components) msgs.push({ warn: true, text: `Bei ${k} Knoten: ${c} statt ${p.components} Komponenten.` });
+  }
+  if (g.badFull.length) msgs.push({ warn: true, text: `Nachbarzahl außerhalb ${p.minDeg}–${p.maxDeg}: ${g.badFull.map((i) => LETTERS[i] + " (" + g.adj[i].length + ")").join(", ")}.` });
+  if (g.badPrefix.length) msgs.push({ warn: true, text: `Bei nur ${p.minNodes} Schülern weniger als ${p.minDeg} Nachbarn: ${g.badPrefix.map((i) => LETTERS[i]).join(", ")}.` });
+  if (!msgs.length) msgs.push({ warn: false, text: `Geprüft: ${compText(p.components)} für jede Klassengröße von ${p.minNodes} bis ${g.n}, ${p.minDeg}–${p.maxDeg} Nachbarn pro Knoten.` });
+  return msgs;
+}
+
+function makeDocument(p) {
+  const g = generateGraph(p);
+  const pos = layoutGraph(g, p.seed);
+  const pages = slipPages(g, p);
+  if (p.solution) pages.push(solutionPage(g, p, pos));
+  return { g, pos, pdf: buildPdf(pages), checks: checkGraph(g, p) };
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+function svgPreview(g, p, pos) {
+  const W = 640, H = 440, ns = "http://www.w3.org/2000/svg";
+  const pts = fitToBox(pos, [0, 0, W, H], 26);
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const el = (name, attrs, text) => {
+    const e = document.createElementNS(ns, name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text) e.textContent = text;
+    svg.appendChild(e);
+  };
+  const optional = (i) => i >= p.minNodes;
+  for (const [i, j] of edgesOf(g)) {
+    el("line", { x1: pts[i][0], y1: pts[i][1], x2: pts[j][0], y2: pts[j][1], stroke: "#222", "stroke-width": 1.5,
+      "stroke-dasharray": optional(i) || optional(j) ? "5 3" : "none" });
+  }
+  for (let i = 0; i < g.n; i++) {
+    const f = COMP_FILL[p.components > 1 ? (g.comp[i] + 1) % COMP_FILL.length || 1 : 0].map((v) => Math.round(v * 255));
+    el("circle", { cx: pts[i][0], cy: pts[i][1], r: 15, fill: `rgb(${f.join(",")})`, stroke: "#222", "stroke-width": 1.5,
+      "stroke-dasharray": optional(i) ? "4 2" : "none" });
+    el("text", { x: pts[i][0], y: pts[i][1] + 5, "text-anchor": "middle", "font-size": 14, "font-weight": "bold",
+      "font-family": "Helvetica, Arial, sans-serif" }, LETTERS[i]);
+  }
+  return svg;
+}
+
+function readForm() {
+  const v = (id) => document.getElementById(id).value;
+  return { nodes: v("nodes"), minNodes: v("minNodes"), components: v("components"), minDeg: v("minDeg"),
+    maxDeg: v("maxDeg"), seed: v("seed"), label: v("label"), solution: document.getElementById("solution").checked };
+}
+
+let current = null;
+function update() {
+  const { p, msgs } = normalizeParams(readForm());
+  current = { p, ...makeDocument(p) };
+  const wrap = document.getElementById("svgwrap");
+  wrap.replaceChildren(svgPreview(current.g, p, current.pos));
+  document.getElementById("adj").textContent =
+    current.g.adj.map((a, i) => `${LETTERS[i]}: ${a.map((j) => LETTERS[j]).join(", ")}`).join("\n");
+  const box = document.getElementById("msgs");
+  box.replaceChildren();
+  for (const m of [...msgs.map((t) => ({ warn: true, text: t })), ...current.checks]) {
+    const d = document.createElement("div");
+    d.className = m.warn ? "warn" : "ok";
+    d.textContent = m.text;
+    box.appendChild(d);
+  }
+}
+
+function download() {
+  if (!current) update();
+  const { p, pdf } = current;
+  const blob = new Blob([pdf], { type: "application/pdf" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `graphzettel_${p.label.replace(/[^A-Za-z0-9_-]+/g, "_")}_${p.nodes}k_${p.components}c_seed${p.seed}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+if (typeof document !== "undefined") {
+  document.getElementById("seed").value = Math.floor(Math.random() * 100000);
+  document.getElementById("form").addEventListener("input", update);
+  document.getElementById("rand").addEventListener("click", () => {
+    document.getElementById("seed").value = Math.floor(Math.random() * 100000);
+    update();
+  });
+  document.getElementById("pdf").addEventListener("click", download);
+  update();
+}
+</script>
+</body>
+</html>
