@@ -15,7 +15,7 @@
   form { display:grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap:12px 16px; }
   label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:4px; }
   label.check { flex-direction:row; align-items:center; gap:8px; color:var(--fg); }
-  input[type=number], input[type=text] { font-size:1rem; padding:6px 8px; border:1px solid #bbb; border-radius:5px; }
+  input[type=number], input[type=text], select { font-size:1rem; padding:6px 8px; border:1px solid #bbb; border-radius:5px; }
   .seedrow { display:flex; gap:6px; }
   .seedrow input { flex:1; min-width:0; }
   button { font-size:1rem; padding:7px 14px; border-radius:5px; border:1px solid #999; background:#f2f2f2; cursor:pointer; }
@@ -43,8 +43,10 @@
         <input type="number" id="nodes" min="3" max="26" value="25"></label>
       <label>Garantie ab … anwesenden Schülern
         <input type="number" id="minNodes" min="2" max="26" value="18"></label>
+      <label>Zusammenhang
+        <select id="connectivity"><option value="connected" selected>zusammenhängend</option><option value="disconnected">unzusammenhängend</option></select></label>
       <label>Anzahl Komponenten
-        <input type="number" id="components" min="1" max="8" value="1"></label>
+        <input type="number" id="components" min="2" max="8" value="2" disabled></label>
       <label>Min. Nachbarn pro Knoten
         <input type="number" id="minDeg" min="1" max="5" value="2"></label>
       <label>Max. Nachbarn pro Knoten
@@ -466,7 +468,7 @@ function solutionPage(g, p, pos) {
   const page = new PdfPage(A4W, A4H);
   const m = 40;
   page.text(m, 52, "Lösung – " + p.label, 16, true);
-  page.text(m, 70, `Seed ${p.seed} · ${g.n} Knoten (A–${LETTERS[g.n - 1]}) · ${compText(p.components)} · Garantie ab ${p.minNodes} Schülern`, 9, false);
+  page.text(m, 70, `Seed ${p.seed} · ${g.n} Knoten (A–${LETTERS[g.n - 1]}) · ${p.components === 1 ? "zusammenhängend" : "nicht zusammenhängend (" + compText(p.components) + ")"} · Garantie ab ${p.minNodes} Schülern`, 9, false);
 
   const box = [m, 84, A4W - 2 * m, 390];
   page.lineWidth(0.5).stroke(0.75, 0.75, 0.75).fill(1, 1, 1);
@@ -526,7 +528,8 @@ function solutionPage(g, p, pos) {
 function normalizeParams(raw) {
   const int = (v, d) => (Number.isFinite(+v) && String(v).trim() !== "" ? Math.round(+v) : d);
   const p = {
-    nodes: int(raw.nodes, 25), minNodes: int(raw.minNodes, 18), components: int(raw.components, 1),
+    nodes: int(raw.nodes, 25), minNodes: int(raw.minNodes, 18),
+    components: raw.connectivity === "disconnected" ? Math.max(2, int(raw.components, 2)) : 1,
     minDeg: int(raw.minDeg, 2), maxDeg: int(raw.maxDeg, 3), seed: int(raw.seed, 1) >>> 0,
     label: String(raw.label || "").trim() || "V1", solution: raw.solution !== false,
   };
@@ -537,6 +540,10 @@ function normalizeParams(raw) {
   };
   clamp("nodes", 3, 26);
   clamp("minNodes", 1, p.nodes);
+  if (p.components > 1 && Math.floor(p.minNodes / 2) < 2) {
+    msgs.push("Für unzusammenhängend muss „Garantie ab“ mindestens 4 sein – zusammenhängend erzeugt.");
+    p.components = 1;
+  }
   clamp("components", 1, Math.max(1, Math.floor(p.minNodes / 2)));
   clamp("maxDeg", 1, 5);
   clamp("minDeg", 1, p.maxDeg);
@@ -594,7 +601,8 @@ function svgPreview(g, p, pos) {
 
 function readForm() {
   const v = (id) => document.getElementById(id).value;
-  return { nodes: v("nodes"), minNodes: v("minNodes"), components: v("components"), minDeg: v("minDeg"),
+  document.getElementById("components").disabled = v("connectivity") !== "disconnected";
+  return { nodes: v("nodes"), minNodes: v("minNodes"), connectivity: v("connectivity"), components: v("components"), minDeg: v("minDeg"),
     maxDeg: v("maxDeg"), seed: v("seed"), label: v("label"), solution: document.getElementById("solution").checked };
 }
 
@@ -631,6 +639,7 @@ function download() {
 if (typeof document !== "undefined") {
   document.getElementById("seed").value = Math.floor(Math.random() * 100000);
   document.getElementById("form").addEventListener("input", update);
+  document.getElementById("form").addEventListener("change", update);
   document.getElementById("rand").addEventListener("click", () => {
     document.getElementById("seed").value = Math.floor(Math.random() * 100000);
     update();
